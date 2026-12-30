@@ -4,10 +4,10 @@
 
 static bool g_tvOn = false;
 static bool g_hooked = false;
+static IDirect3DDevice9* g_liveDev = nullptr;
 
 typedef HRESULT(WINAPI* EndScene_t)(IDirect3DDevice9* pDevice);
 static EndScene_t g_origEndScene = nullptr;
-static void** g_endSceneSlot = nullptr;
 
 void WriteLog(const char* msg) {
     FILE* f = nullptr;
@@ -47,71 +47,53 @@ HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* pDevice) {
             DrawHudText(pDevice);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Keep game alive if backbuffer DC is unavailable on a frame
     }
-    return g_origEndScene(pDevice);
+    return g_origEndScene ? g_origEndScene(pDevice) : D3D_OK;
 }
 
-bool InstallEndSceneHook() {
-    HMODULE hD3D = GetModuleHandleA("d3d9.dll");
-    if (!hD3D) hD3D = LoadLibraryA("d3d9.dll");
-    if (!hD3D) return false;
+bool TryHookLiveDevice() {
+    // Common GTA SA 1.0 US D3D9 device pointer
+    IDirect3DDevice9** ppDev = reinterpret_cast<IDirect3DDevice9**>(0xC97C28);
 
-    typedef IDirect3D9*(WINAPI* Direct3DCreate9_t)(UINT);
-    auto pCreate = reinterpret_cast<Direct3DCreate9_t>(GetProcAddress(hD3D, "Direct3DCreate9"));
-    if (!pCreate) return false;
+    __try {
+        if (!ppDev || !*ppDev) {
+            WriteLog("LIVE PTR: NULL at 0xC97C28");
+            return false;
+        }
 
-    IDirect3D9* pD3D = pCreate(D3D_SDK_VERSION);
-    if (!pD3D) return false;
+        IDirect3DDevice9* pDev = *ppDev;
+        void** vtable = *reinterpret_cast<void***>(pDev);
+        if (!vtable || !vtable[42]) {
+            WriteLog("LIVE PTR: Invalid vtable");
+            return false;
+        }
 
-    HWND hDummy = CreateWindowExA(
-        0, "STATIC", "dummy", WS_POPUP, 0, 0, 1, 1,
-        nullptr, nullptr, GetModuleHandleA(nullptr), nullptr
-    );
-    if (!hDummy) {
-        pD3D->Release();
-        return false;
+        g_liveDev = pDev;
+        g_origEndScene = reinterpret_cast<EndScene_t>(vtable[42]);
+
+        DWORD oldProtect = 0;
+        if (VirtualProtect(&vtable[42], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+            vtable[42] = reinterpret_cast<void*>(&Hooked_EndScene);
+            VirtualProtect(&vtable[42], sizeof(void*), oldProtect, &oldProtect);
+            WriteLog("HUD HOOK: VTABLE[42] ATTACHED");
+            return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        WriteLog("LIVE PTR: Exception while reading 0xC97C28");
     }
-
-    D3DPRESENT_PARAMETERS d3dpp = {};
-    d3dpp.Windowed = TRUE;
-    d3dpp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    d3dpp.hDeviceWindow = hDummy;
-
-    IDirect3DDevice9* pDummyDev = nullptr;
-    HRESULT hr = pD3D->CreateDevice(
-        D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hDummy,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &d3dpp, &pDummyDev
-    );
-
-    if (FAILED(hr) || !pDummyDev) {
-        DestroyWindow(hDummy);
-        pD3D->Release();
-        return false;
-    }
-
-    void** vtable = *reinterpret_cast<void***>(pDummyDev);
-    void* targetEndScene = vtable[42];
-
-    pDummyDev->Release();
-    DestroyWindow(hDummy);
-    pD3D->Release();
-
-    // Find GTA SA's live device vtable pointer via common static scan or patch dummy slot fallback
-    // Note: in DX9 games, patching vtable[42] on the game's device pointer is safest;
-    // here we log readiness first before detours.
-    WriteLog("EndScene target located");
-    (void)targetEndScene;
     return false;
 }
 
 DWORD WINAPI MainThread(LPVOID lpParam) {
-    Sleep(1500);
-    WriteLog("CJTV.asi LOADED (HUD test)");
+    Sleep(3000);
+    WriteLog("CJTV.asi LOADED (Live PTR test)");
     WriteLog(HasTxdFile() ? "FOUND: CJTV_assets\\CJ_TV_SCREEN.txd" : "MISSING: CJTV_assets\\CJ_TV_SCREEN.txd");
 
-    g_hooked = InstallEndSceneHook();
-    WriteLog(g_hooked ? "HUD HOOK: ACTIVE" : "HUD HOOK: NEEDS LIVE DEVICE PTR");
+    for (int i = 0; i < 10 && !g_hooked; ++i) {
+        g_hooked = TryHookLiveDevice();
+        if (!g_hooked) Sleep(1000);
+    }
+
     Beep(750, 200);
 
     while (true) {

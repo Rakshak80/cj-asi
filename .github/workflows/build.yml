@@ -18,7 +18,7 @@ jobs:
           arch: x86
 
       - name: Compile CJTV.asi
-        run: cl /LD /O2 main.cpp user32.lib /Fe:CJTV.asi
+        run: cl /LD /O2 /EHsc main.cpp user32.lib d3d9.lib /Fe:CJTV.asi
 
       - name: Upload CJTV.asi
         uses: actions/upload-artifact@v4

@@ -3,14 +3,18 @@
 #include <cstdio>
 
 static bool g_tvOn = false;
+static bool g_swapArmed = false;
 static bool g_hudHooked = false;
 static bool g_dipHooked = false;
 static bool g_loggedEndSceneHit = false;
 
 static unsigned long long g_endSceneCalls = 0;
 static unsigned long long g_dipCalls = 0;
+static unsigned long long g_swappedDraws = 0;
 
 static IDirect3DDevice9* g_liveDev = nullptr;
+static IDirect3DTexture9* g_testTex = nullptr;
+static bool g_wantDumpTextures = false;
 
 typedef HRESULT(WINAPI* EndScene_t)(IDirect3DDevice9* pDevice);
 typedef HRESULT(WINAPI* DrawIndexedPrimitive_t)(
@@ -31,9 +35,9 @@ struct HudVertex {
     DWORD color;
 };
 
-void WriteLog(const char* msg) {
+void WriteLog(const char* file, const char* msg) {
     FILE* f = nullptr;
-    if (fopen_s(&f, "cjtv_test.txt", "a") == 0 && f) {
+    if (fopen_s(&f, file, "a") == 0 && f) {
         fprintf(f, "%s\n", msg);
         fclose(f);
     }
@@ -44,9 +48,37 @@ bool HasTxdFile() {
     return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 }
 
+void EnsureTestTexture(IDirect3DDevice9* pDevice) {
+    if (g_testTex || !pDevice) return;
+
+    const UINT W = 256;
+    const UINT H = 256;
+    if (FAILED(pDevice->CreateTexture(W, H, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_testTex, nullptr)) || !g_testTex) {
+        return;
+    }
+
+    D3DLOCKED_RECT lr = {};
+    if (SUCCEEDED(g_testTex->LockRect(0, &lr, nullptr, 0)) && lr.pBits) {
+        const DWORD bars[8] = {
+            0xFFFFFFFF, 0xFFFFFF00, 0xFF00FFFF, 0xFF00FF00,
+            0xFFFF00FF, 0xFFFF0000, 0xFF0000FF, 0xFF101010
+        };
+        for (UINT y = 0; y < H; ++y) {
+            DWORD* row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lr.pBits) + y * lr.Pitch);
+            for (UINT x = 0; x < W; ++x) {
+                UINT barIdx = (x * 8) / W;
+                row[x] = bars[barIdx];
+            }
+        }
+        g_testTex->UnlockRect(0);
+        WriteLog("cjtv_test.txt", "TEST TEX: 256x256 color bars created");
+    }
+}
+
 void DrawStatusIndicator(IDirect3DDevice9* pDevice) {
-    // Top-left corner indicator bar (works even when GetDC fails in fullscreen/flip)
-    DWORD col = g_tvOn ? D3DCOLOR_ARGB(230, 0, 220, 110) : D3DCOLOR_ARGB(230, 220, 60, 60);
+    DWORD col = g_tvOn
+        ? (g_swapArmed ? D3DCOLOR_ARGB(240, 0, 220, 110) : D3DCOLOR_ARGB(240, 255, 190, 0))
+        : D3DCOLOR_ARGB(240, 220, 60, 60);
 
     HudVertex quad[4] = {
         { 20.0f, 20.0f, 0.0f, 1.0f, col },
@@ -90,9 +122,10 @@ HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* pDevice) {
         g_endSceneCalls++;
         if (!g_loggedEndSceneHit) {
             g_loggedEndSceneHit = true;
-            WriteLog("ENDSCENE HIT: Frame hook active");
+            WriteLog("cjtv_test.txt", "ENDSCENE HIT: Frame hook active");
         }
         if (pDevice) {
+            EnsureTestTexture(pDevice);
             DrawStatusIndicator(pDevice);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -111,8 +144,33 @@ HRESULT WINAPI Hooked_DIP(
 ) {
     __try {
         g_dipCalls++;
+
+        IDirect3DBaseTexture9* curBase = nullptr;
+        if (pDevice && SUCCEEDED(pDevice->GetTexture(0, &curBase)) && curBase) {
+            IDirect3DTexture9* curTex = nullptr;
+            if (SUCCEEDED(curBase->QueryInterface(IID_IDirect3DTexture9, reinterpret_cast<void**>(&curTex))) && curTex) {
+                D3DSURFACE_DESC desc = {};
+                if (SUCCEEDED(curTex->GetLevelDesc(0, &desc))) {
+                    if (g_wantDumpTextures && (desc.Width >= 128 && desc.Height >= 128)) {
+                        char line[160];
+                        snprintf(line, sizeof(line), "TEX ptr=%p %ux%u fmt=%d prim=%u", curTex, desc.Width, desc.Height, (int)desc.Format, primCount);
+                        WriteLog("cjtv_textures.txt", line);
+                    }
+
+                    // Controlled candidate test: only swap 256x256 or 512x256 when both 0 and 8 are active
+                    if (g_tvOn && g_swapArmed && g_testTex &&
+                        ((desc.Width == 256 && desc.Height == 256) || (desc.Width == 512 && desc.Height == 256))) {
+                        pDevice->SetTexture(0, g_testTex);
+                        g_swappedDraws++;
+                    }
+                }
+                curTex->Release();
+            }
+            curBase->Release();
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+
     return g_origDIP
         ? g_origDIP(pDevice, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount)
         : D3D_OK;
@@ -136,14 +194,14 @@ bool TryHookLiveDevice() {
 
     __try {
         if (!ppDev || !*ppDev) {
-            WriteLog("LIVE PTR: NULL at 0xC97C28");
+            WriteLog("cjtv_test.txt", "LIVE PTR: NULL at 0xC97C28");
             return false;
         }
 
         IDirect3DDevice9* pDev = *ppDev;
         void** vtable = *reinterpret_cast<void***>(pDev);
         if (!vtable) {
-            WriteLog("LIVE PTR: Invalid vtable");
+            WriteLog("cjtv_test.txt", "LIVE PTR: Invalid vtable");
             return false;
         }
 
@@ -158,20 +216,20 @@ bool TryHookLiveDevice() {
         g_origEndScene = reinterpret_cast<EndScene_t>(origES);
         g_origDIP = reinterpret_cast<DrawIndexedPrimitive_t>(origDIP);
 
-        if (g_hudHooked) WriteLog("HUD HOOK: VTABLE[42] ATTACHED");
-        if (g_dipHooked) WriteLog("DIP HOOK: VTABLE[82] ATTACHED");
+        if (g_hudHooked) WriteLog("cjtv_test.txt", "HUD HOOK: VTABLE[42] ATTACHED");
+        if (g_dipHooked) WriteLog("cjtv_test.txt", "DIP HOOK: VTABLE[82] ATTACHED");
 
         return g_hudHooked;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        WriteLog("LIVE PTR: Exception while hooking device");
+        WriteLog("cjtv_test.txt", "LIVE PTR: Exception while hooking device");
     }
     return false;
 }
 
 DWORD WINAPI MainThread(LPVOID lpParam) {
     Sleep(3000);
-    WriteLog("CJTV.asi LOADED (Quad HUD + DIP probe)");
-    WriteLog(HasTxdFile() ? "FOUND: CJTV_assets\\CJ_TV_SCREEN.txd" : "MISSING: CJTV_assets\\CJ_TV_SCREEN.txd");
+    WriteLog("cjtv_test.txt", "CJTV.asi LOADED (Swap prototype)");
+    WriteLog("cjtv_test.txt", HasTxdFile() ? "FOUND: CJTV_assets\\CJ_TV_SCREEN.txd" : "MISSING: CJTV_assets\\CJ_TV_SCREEN.txd");
 
     bool hooked = false;
     for (int i = 0; i < 10 && !hooked; ++i) {
@@ -182,20 +240,28 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     Beep(750, 200);
 
     while (true) {
-        if (GetAsyncKeyState(0x30) & 0x8000) {
+        if (GetAsyncKeyState(0x30) & 0x8000) { // 0
             g_tvOn = !g_tvOn;
-            char logBuf[220];
-            snprintf(
-                logBuf,
-                sizeof(logBuf),
-                "TV: %s (Frames=%llu, DIP=%llu)",
-                g_tvOn ? "ON" : "OFF",
-                g_endSceneCalls,
-                g_dipCalls
-            );
-            WriteLog(logBuf);
+            char buf[180];
+            snprintf(buf, sizeof(buf), "TV: %s | SwapArmed: %s | SwappedDraws: %llu",
+                g_tvOn ? "ON" : "OFF", g_swapArmed ? "YES" : "NO", g_swappedDraws);
+            WriteLog("cjtv_test.txt", buf);
             Beep(g_tvOn ? 1100 : 600, 140);
             Sleep(300);
+        }
+        if (GetAsyncKeyState(0x38) & 0x8000) { // 8
+            g_swapArmed = !g_swapArmed;
+            WriteLog("cjtv_test.txt", g_swapArmed ? "SWAP ARMED: YES" : "SWAP ARMED: NO");
+            Beep(900, 120);
+            Sleep(300);
+        }
+        if (GetAsyncKeyState(0x39) & 0x8000) { // 9
+            g_wantDumpTextures = true;
+            WriteLog("cjtv_test.txt", "DUMPING textures for 1 frame...");
+            Beep(1300, 120);
+            Sleep(120);
+            g_wantDumpTextures = false;
+            Sleep(250);
         }
         Sleep(50);
     }

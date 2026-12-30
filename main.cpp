@@ -4,22 +4,32 @@
 
 static bool g_tvOn = false;
 static bool g_hudHooked = false;
-static bool g_texHooked = false;
+static bool g_dipHooked = false;
 static bool g_loggedEndSceneHit = false;
-static bool g_loggedGetDcFail = false;
 
 static unsigned long long g_endSceneCalls = 0;
-static unsigned long long g_setTextureAllCalls = 0;
-static unsigned long long g_setTextureNonNullCalls = 0;
-static unsigned long long g_stage0NonNullCalls = 0;
+static unsigned long long g_dipCalls = 0;
 
 static IDirect3DDevice9* g_liveDev = nullptr;
 
 typedef HRESULT(WINAPI* EndScene_t)(IDirect3DDevice9* pDevice);
-typedef HRESULT(WINAPI* SetTexture_t)(IDirect3DDevice9* pDevice, DWORD Stage, IDirect3DBaseTexture9* pTexture);
+typedef HRESULT(WINAPI* DrawIndexedPrimitive_t)(
+    IDirect3DDevice9* pDevice,
+    D3DPRIMITIVETYPE Type,
+    INT BaseVertexIndex,
+    UINT MinVertexIndex,
+    UINT NumVertices,
+    UINT startIndex,
+    UINT primCount
+);
 
 static EndScene_t g_origEndScene = nullptr;
-static SetTexture_t g_origSetTexture = nullptr;
+static DrawIndexedPrimitive_t g_origDIP = nullptr;
+
+struct HudVertex {
+    float x, y, z, rhw;
+    DWORD color;
+};
 
 void WriteLog(const char* msg) {
     FILE* f = nullptr;
@@ -34,34 +44,45 @@ bool HasTxdFile() {
     return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 }
 
-void DrawHudText(IDirect3DDevice9* pDevice) {
-    HDC hdc = nullptr;
-    IDirect3DSurface9* backBuffer = nullptr;
-    if (FAILED(pDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) {
-        return;
+void DrawStatusIndicator(IDirect3DDevice9* pDevice) {
+    // Top-left corner indicator bar (works even when GetDC fails in fullscreen/flip)
+    DWORD col = g_tvOn ? D3DCOLOR_ARGB(230, 0, 220, 110) : D3DCOLOR_ARGB(230, 220, 60, 60);
+
+    HudVertex quad[4] = {
+        { 20.0f, 20.0f, 0.0f, 1.0f, col },
+        { 140.0f, 20.0f, 0.0f, 1.0f, col },
+        { 20.0f, 42.0f, 0.0f, 1.0f, col },
+        { 140.0f, 42.0f, 0.0f, 1.0f, col },
+    };
+
+    DWORD oldFVF = 0;
+    IDirect3DVertexDeclaration9* oldDecl = nullptr;
+    IDirect3DBaseTexture9* oldTex0 = nullptr;
+
+    pDevice->GetVertexDeclaration(&oldDecl);
+    pDevice->GetFVF(&oldFVF);
+    pDevice->GetTexture(0, &oldTex0);
+
+    pDevice->SetVertexDeclaration(nullptr);
+    pDevice->SetTexture(0, nullptr);
+    pDevice->SetRenderState(D3DRS_LIGHTING, FALSE);
+    pDevice->SetRenderState(D3DRS_ZENABLE, FALSE);
+    pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    pDevice->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    pDevice->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    pDevice->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+
+    pDevice->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(HudVertex));
+
+    pDevice->SetTexture(0, oldTex0);
+    if (oldTex0) oldTex0->Release();
+
+    if (oldDecl) {
+        pDevice->SetVertexDeclaration(oldDecl);
+        oldDecl->Release();
+    } else {
+        pDevice->SetFVF(oldFVF);
     }
-
-    if (SUCCEEDED(backBuffer->GetDC(&hdc)) && hdc) {
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, g_tvOn ? RGB(0, 255, 120) : RGB(255, 90, 90));
-
-        char buf[200];
-        snprintf(
-            buf,
-            sizeof(buf),
-            "CJTV: %s | TexAll: %llu | S0: %llu",
-            g_tvOn ? "ON" : "OFF",
-            g_setTextureNonNullCalls,
-            g_stage0NonNullCalls
-        );
-        TextOutA(hdc, 24, 24, buf, (int)lstrlenA(buf));
-
-        backBuffer->ReleaseDC(hdc);
-    } else if (!g_loggedGetDcFail) {
-        g_loggedGetDcFail = true;
-        WriteLog("HUD WARN: GetDC failed on backBuffer (fullscreen/flip mode)");
-    }
-    backBuffer->Release();
 }
 
 HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* pDevice) {
@@ -72,25 +93,29 @@ HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* pDevice) {
             WriteLog("ENDSCENE HIT: Frame hook active");
         }
         if (pDevice) {
-            DrawHudText(pDevice);
+            DrawStatusIndicator(pDevice);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return g_origEndScene ? g_origEndScene(pDevice) : D3D_OK;
 }
 
-HRESULT WINAPI Hooked_SetTexture(IDirect3DDevice9* pDevice, DWORD Stage, IDirect3DBaseTexture9* pTexture) {
+HRESULT WINAPI Hooked_DIP(
+    IDirect3DDevice9* pDevice,
+    D3DPRIMITIVETYPE Type,
+    INT BaseVertexIndex,
+    UINT MinVertexIndex,
+    UINT NumVertices,
+    UINT startIndex,
+    UINT primCount
+) {
     __try {
-        g_setTextureAllCalls++;
-        if (pTexture) {
-            g_setTextureNonNullCalls++;
-            if (Stage == 0) {
-                g_stage0NonNullCalls++;
-            }
-        }
+        g_dipCalls++;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    return g_origSetTexture ? g_origSetTexture(pDevice, Stage, pTexture) : D3D_OK;
+    return g_origDIP
+        ? g_origDIP(pDevice, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount)
+        : D3D_OK;
 }
 
 bool HookVtableSlot(void** vtable, int index, void* hookFunc, void** origOut) {
@@ -125,16 +150,16 @@ bool TryHookLiveDevice() {
         g_liveDev = pDev;
 
         void* origES = nullptr;
-        void* origST = nullptr;
+        void* origDIP = nullptr;
 
         g_hudHooked = HookVtableSlot(vtable, 42, &Hooked_EndScene, &origES);
-        g_texHooked = HookVtableSlot(vtable, 65, &Hooked_SetTexture, &origST);
+        g_dipHooked = HookVtableSlot(vtable, 82, &Hooked_DIP, &origDIP);
 
         g_origEndScene = reinterpret_cast<EndScene_t>(origES);
-        g_origSetTexture = reinterpret_cast<SetTexture_t>(origST);
+        g_origDIP = reinterpret_cast<DrawIndexedPrimitive_t>(origDIP);
 
         if (g_hudHooked) WriteLog("HUD HOOK: VTABLE[42] ATTACHED");
-        if (g_texHooked) WriteLog("TEX HOOK: VTABLE[65] ATTACHED");
+        if (g_dipHooked) WriteLog("DIP HOOK: VTABLE[82] ATTACHED");
 
         return g_hudHooked;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -145,7 +170,7 @@ bool TryHookLiveDevice() {
 
 DWORD WINAPI MainThread(LPVOID lpParam) {
     Sleep(3000);
-    WriteLog("CJTV.asi LOADED (Texture diagnostics)");
+    WriteLog("CJTV.asi LOADED (Quad HUD + DIP probe)");
     WriteLog(HasTxdFile() ? "FOUND: CJTV_assets\\CJ_TV_SCREEN.txd" : "MISSING: CJTV_assets\\CJ_TV_SCREEN.txd");
 
     bool hooked = false;
@@ -159,16 +184,14 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     while (true) {
         if (GetAsyncKeyState(0x30) & 0x8000) {
             g_tvOn = !g_tvOn;
-            char logBuf[256];
+            char logBuf[220];
             snprintf(
                 logBuf,
                 sizeof(logBuf),
-                "TV: %s (Frames=%llu, TexAll=%llu, NonNull=%llu, Stage0=%llu)",
+                "TV: %s (Frames=%llu, DIP=%llu)",
                 g_tvOn ? "ON" : "OFF",
                 g_endSceneCalls,
-                g_setTextureAllCalls,
-                g_setTextureNonNullCalls,
-                g_stage0NonNullCalls
+                g_dipCalls
             );
             WriteLog(logBuf);
             Beep(g_tvOn ? 1100 : 600, 140);

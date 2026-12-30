@@ -3,10 +3,11 @@
 #include <cstdio>
 
 static bool g_tvOn = false;
-static bool g_swapArmed = false;
 static bool g_hudHooked = false;
 static bool g_dipHooked = false;
 static bool g_loggedEndSceneHit = false;
+static bool g_wantDumpTextures = false;
+static bool g_captureNextTex = false;
 
 static unsigned long long g_endSceneCalls = 0;
 static unsigned long long g_dipCalls = 0;
@@ -14,7 +15,8 @@ static unsigned long long g_swappedDraws = 0;
 
 static IDirect3DDevice9* g_liveDev = nullptr;
 static IDirect3DTexture9* g_testTex = nullptr;
-static bool g_wantDumpTextures = false;
+static IDirect3DTexture9* g_lastSeenTex = nullptr;
+static IDirect3DTexture9* g_targetTex = nullptr;
 
 typedef HRESULT(WINAPI* EndScene_t)(IDirect3DDevice9* pDevice);
 typedef HRESULT(WINAPI* DrawIndexedPrimitive_t)(
@@ -76,9 +78,10 @@ void EnsureTestTexture(IDirect3DDevice9* pDevice) {
 }
 
 void DrawStatusIndicator(IDirect3DDevice9* pDevice) {
-    DWORD col = g_tvOn
-        ? (g_swapArmed ? D3DCOLOR_ARGB(240, 0, 220, 110) : D3DCOLOR_ARGB(240, 255, 190, 0))
-        : D3DCOLOR_ARGB(240, 220, 60, 60);
+    DWORD col = !g_tvOn
+        ? D3DCOLOR_ARGB(240, 220, 60, 60)                               // Red: TV OFF
+        : (g_targetTex ? D3DCOLOR_ARGB(240, 0, 220, 110)                 // Green: TV ON + Target Locked
+                       : D3DCOLOR_ARGB(240, 255, 165, 0));               // Orange: TV ON + Unlocked
 
     HudVertex quad[4] = {
         { 20.0f, 20.0f, 0.0f, 1.0f, col },
@@ -151,8 +154,12 @@ HRESULT WINAPI Hooked_DIP(
                 IDirect3DTexture9* curTex = static_cast<IDirect3DTexture9*>(curBase);
                 D3DSURFACE_DESC desc = {};
                 if (SUCCEEDED(curTex->GetLevelDesc(0, &desc))) {
-                    if (g_wantDumpTextures && (desc.Width >= 128 && desc.Height >= 128)) {
-                        char line[160];
+                    if (desc.Width >= 64 && desc.Height >= 64 && curTex != g_testTex) {
+                        g_lastSeenTex = curTex;
+                    }
+
+                    if (g_wantDumpTextures && desc.Width >= 64 && desc.Height >= 64) {
+                        char line[180];
                         snprintf(
                             line,
                             sizeof(line),
@@ -166,9 +173,15 @@ HRESULT WINAPI Hooked_DIP(
                         WriteLog("cjtv_textures.txt", line);
                     }
 
-                    // Controlled candidate test: only swap 256x256 or 512x256 when both 0 and 8 are active
-                    if (g_tvOn && g_swapArmed && g_testTex &&
-                        ((desc.Width == 256 && desc.Height == 256) || (desc.Width == 512 && desc.Height == 256))) {
+                    if (g_captureNextTex && desc.Width >= 64 && desc.Height >= 64 && curTex != g_testTex) {
+                        g_targetTex = curTex;
+                        g_captureNextTex = false;
+                        char logBuf[180];
+                        snprintf(logBuf, sizeof(logBuf), "LOCKED TARGET TEX=%p (%ux%u)", g_targetTex, desc.Width, desc.Height);
+                        WriteLog("cjtv_test.txt", logBuf);
+                    }
+
+                    if (g_tvOn && g_targetTex && g_testTex && curTex == g_targetTex) {
                         pDevice->SetTexture(0, g_testTex);
                         g_swappedDraws++;
                     }
@@ -236,7 +249,7 @@ bool TryHookLiveDevice() {
 
 DWORD WINAPI MainThread(LPVOID lpParam) {
     Sleep(3000);
-    WriteLog("cjtv_test.txt", "CJTV.asi LOADED (Swap prototype)");
+    WriteLog("cjtv_test.txt", "CJTV.asi LOADED (Single-texture lock swap)");
     WriteLog("cjtv_test.txt", HasTxdFile() ? "FOUND: CJTV_assets\\CJ_TV_SCREEN.txd" : "MISSING: CJTV_assets\\CJ_TV_SCREEN.txd");
 
     bool hooked = false;
@@ -251,16 +264,29 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
         if (GetAsyncKeyState(0x30) & 0x8000) { // 0
             g_tvOn = !g_tvOn;
             char buf[180];
-            snprintf(buf, sizeof(buf), "TV: %s | SwapArmed: %s | SwappedDraws: %llu",
-                g_tvOn ? "ON" : "OFF", g_swapArmed ? "YES" : "NO", g_swappedDraws);
+            snprintf(buf, sizeof(buf), "TV: %s | Target=%p | SwappedDraws=%llu",
+                g_tvOn ? "ON" : "OFF", g_targetTex, g_swappedDraws);
             WriteLog("cjtv_test.txt", buf);
             Beep(g_tvOn ? 1100 : 600, 140);
             Sleep(300);
         }
-        if (GetAsyncKeyState(0x38) & 0x8000) { // 8
-            g_swapArmed = !g_swapArmed;
-            WriteLog("cjtv_test.txt", g_swapArmed ? "SWAP ARMED: YES" : "SWAP ARMED: NO");
-            Beep(900, 120);
+        if (GetAsyncKeyState(0x37) & 0x8000) { // 7
+            if (g_targetTex) {
+                g_targetTex = nullptr;
+                WriteLog("cjtv_test.txt", "TARGET UNLOCKED");
+                Beep(700, 120);
+            } else {
+                g_captureNextTex = true;
+                WriteLog("cjtv_test.txt", "CAPTURING next texture...");
+                Beep(1200, 120);
+            }
+            Sleep(300);
+        }
+        if (GetAsyncKeyState(0x36) & 0x8000) { // 6
+            g_targetTex = nullptr;
+            g_captureNextTex = false;
+            WriteLog("cjtv_test.txt", "TARGET CLEARED");
+            Beep(500, 120);
             Sleep(300);
         }
         if (GetAsyncKeyState(0x39) & 0x8000) { // 9

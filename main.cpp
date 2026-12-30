@@ -6,7 +6,12 @@ static bool g_tvOn = false;
 static bool g_hudHooked = false;
 static bool g_texHooked = false;
 static bool g_loggedEndSceneHit = false;
-static unsigned long long g_setTextureCalls = 0;
+static bool g_loggedGetDcFail = false;
+
+static unsigned long long g_endSceneCalls = 0;
+static unsigned long long g_setTextureAllCalls = 0;
+static unsigned long long g_setTextureNonNullCalls = 0;
+static unsigned long long g_stage0NonNullCalls = 0;
 
 static IDirect3DDevice9* g_liveDev = nullptr;
 
@@ -40,23 +45,28 @@ void DrawHudText(IDirect3DDevice9* pDevice) {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, g_tvOn ? RGB(0, 255, 120) : RGB(255, 90, 90));
 
-        char buf[160];
+        char buf[200];
         snprintf(
             buf,
             sizeof(buf),
-            "CJTV: %s | SwapCalls: %llu",
+            "CJTV: %s | TexAll: %llu | S0: %llu",
             g_tvOn ? "ON" : "OFF",
-            g_setTextureCalls
+            g_setTextureNonNullCalls,
+            g_stage0NonNullCalls
         );
         TextOutA(hdc, 24, 24, buf, (int)lstrlenA(buf));
 
         backBuffer->ReleaseDC(hdc);
+    } else if (!g_loggedGetDcFail) {
+        g_loggedGetDcFail = true;
+        WriteLog("HUD WARN: GetDC failed on backBuffer (fullscreen/flip mode)");
     }
     backBuffer->Release();
 }
 
 HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* pDevice) {
     __try {
+        g_endSceneCalls++;
         if (!g_loggedEndSceneHit) {
             g_loggedEndSceneHit = true;
             WriteLog("ENDSCENE HIT: Frame hook active");
@@ -71,9 +81,12 @@ HRESULT WINAPI Hooked_EndScene(IDirect3DDevice9* pDevice) {
 
 HRESULT WINAPI Hooked_SetTexture(IDirect3DDevice9* pDevice, DWORD Stage, IDirect3DBaseTexture9* pTexture) {
     __try {
-        if (g_tvOn && pTexture && Stage == 0) {
-            g_setTextureCalls++;
-            // Placeholder for matching CJ_TV_SCREEN texture pointer / override
+        g_setTextureAllCalls++;
+        if (pTexture) {
+            g_setTextureNonNullCalls++;
+            if (Stage == 0) {
+                g_stage0NonNullCalls++;
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -132,7 +145,7 @@ bool TryHookLiveDevice() {
 
 DWORD WINAPI MainThread(LPVOID lpParam) {
     Sleep(3000);
-    WriteLog("CJTV.asi LOADED (HUD + SetTexture hook test)");
+    WriteLog("CJTV.asi LOADED (Texture diagnostics)");
     WriteLog(HasTxdFile() ? "FOUND: CJTV_assets\\CJ_TV_SCREEN.txd" : "MISSING: CJTV_assets\\CJ_TV_SCREEN.txd");
 
     bool hooked = false;
@@ -146,8 +159,17 @@ DWORD WINAPI MainThread(LPVOID lpParam) {
     while (true) {
         if (GetAsyncKeyState(0x30) & 0x8000) {
             g_tvOn = !g_tvOn;
-            char logBuf[128];
-            snprintf(logBuf, sizeof(logBuf), "TV: %s (SwapCalls=%llu)", g_tvOn ? "ON" : "OFF", g_setTextureCalls);
+            char logBuf[256];
+            snprintf(
+                logBuf,
+                sizeof(logBuf),
+                "TV: %s (Frames=%llu, TexAll=%llu, NonNull=%llu, Stage0=%llu)",
+                g_tvOn ? "ON" : "OFF",
+                g_endSceneCalls,
+                g_setTextureAllCalls,
+                g_setTextureNonNullCalls,
+                g_stage0NonNullCalls
+            );
             WriteLog(logBuf);
             Beep(g_tvOn ? 1100 : 600, 140);
             Sleep(300);

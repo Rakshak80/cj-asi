@@ -9,6 +9,7 @@
 #include <shlwapi.h>
 #include <cstdio>
 #include <cstdarg>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -19,6 +20,14 @@
 namespace {
 
 constexpr uintptr_t SA_D3D9_DEVICE_PTR = 0x00C97C28;
+constexpr uintptr_t SA_PLAYER_PED_PTR  = 0x00B6F5F0; // CPools / FindPlayerPed pointer in GTA SA 1.0 US
+constexpr uintptr_t SA_AREA_CODE_ADDR  = 0x00B72914; // CGame::currArea
+
+// Grove Street CJ house TV approximate interior coordinates
+constexpr float CJ_TV_X = 2496.2f;
+constexpr float CJ_TV_Y = -1693.5f;
+constexpr float CJ_TV_Z = 1014.8f;
+constexpr float CJ_TV_RADIUS = 14.0f;
 
 struct VertexTL {
     float x, y, z, rhw;
@@ -40,10 +49,12 @@ bool               g_liveHooked       = false;
 volatile LONG      g_inEndScene       = 0;
 
 bool               g_overlayEnabled   = false;
-bool               g_photoMode        = false;
+bool               g_photoMode        = true; // Default photo-first (less lag)
 bool               g_muted            = false;
 bool               g_consoleReady     = false;
 bool               g_loggedFirstEnd   = false;
+bool               g_allowAnywhere    = false;
+bool               g_lastNearTv       = false;
 ULONGLONG          g_endSceneCalls    = 0;
 ULONGLONG          g_lastLogTick      = 0;
 
@@ -117,10 +128,7 @@ void LogMsg(const char* fmt, ...) {
 }
 
 void InitCornerConsole() {
-    if (PathFileExistsW((g_rootDir + L"\\cjtv_console.off").c_str())) {
-        LogMsg("Console skipped (cjtv_console.off present)");
-        return;
-    }
+    if (PathFileExistsW((g_rootDir + L"\\cjtv_console.off").c_str())) return;
     if (AllocConsole()) {
         g_consoleReady = true;
         SetConsoleTitleA("CJTV Debug");
@@ -133,9 +141,39 @@ void InitCornerConsole() {
         freopen_s(&fp, "CONOUT$", "w", stdout);
         freopen_s(&fp, "CONOUT$", "w", stderr);
         LogMsg("Corner console allocated");
-    } else {
-        LogMsg("AllocConsole failed (err=%lu)", GetLastError());
     }
+}
+
+bool IsNearCJHouseTV(float* outDist = nullptr, int* outArea = nullptr) {
+    if (g_allowAnywhere) {
+        if (outDist) *outDist = 0.0f;
+        if (outArea) *outArea = -1;
+        return true;
+    }
+
+    if (IsBadReadPtr(reinterpret_cast<const void*>(SA_AREA_CODE_ADDR), sizeof(int)) ||
+        IsBadReadPtr(reinterpret_cast<const void*>(SA_PLAYER_PED_PTR), sizeof(uintptr_t))) {
+        return false;
+    }
+
+    int area = *reinterpret_cast<const int*>(SA_AREA_CODE_ADDR);
+    if (outArea) *outArea = area;
+    if (area == 0) return false; // Outdoors
+
+    uintptr_t ped = *reinterpret_cast<const uintptr_t*>(SA_PLAYER_PED_PTR);
+    if (!ped || IsBadReadPtr(reinterpret_cast<const void*>(ped), 0x30)) return false;
+
+    uintptr_t matrix = *reinterpret_cast<const uintptr_t*>(ped + 0x14);
+    if (!matrix || IsBadReadPtr(reinterpret_cast<const void*>(matrix + 0x30), sizeof(float) * 3)) return false;
+
+    const float* pos = reinterpret_cast<const float*>(matrix + 0x30);
+    float dx = pos[0] - CJ_TV_X;
+    float dy = pos[1] - CJ_TV_Y;
+    float dz = pos[2] - CJ_TV_Z;
+    float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (outDist) *outDist = dist;
+
+    return dist <= CJ_TV_RADIUS;
 }
 
 std::wstring ToLower(std::wstring s) {
@@ -151,11 +189,7 @@ bool HasExt(const std::wstring& path, const std::vector<std::wstring>& exts) {
 }
 
 void EnsureDir(const std::wstring& dir) {
-    BOOL ok = CreateDirectoryW(dir.c_str(), nullptr);
-    DWORD err = GetLastError();
-    if (!ok && err != ERROR_ALREADY_EXISTS) {
-        LogMsg("EnsureDir failed: %s (err=%lu)", WideToUtf8(dir).c_str(), err);
-    }
+    CreateDirectoryW(dir.c_str(), nullptr);
 }
 
 void ScanFolder(const std::wstring& dir, const std::vector<std::wstring>& exts, std::vector<std::wstring>& out) {
@@ -163,10 +197,7 @@ void ScanFolder(const std::wstring& dir, const std::vector<std::wstring>& exts, 
     WIN32_FIND_DATAW ffd{};
     std::wstring pattern = dir + L"\\*";
     HANDLE h = FindFirstFileW(pattern.c_str(), &ffd);
-    if (h == INVALID_HANDLE_VALUE) {
-        LogMsg("ScanFolder empty/missing: %s (err=%lu)", WideToUtf8(dir).c_str(), GetLastError());
-        return;
-    }
+    if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         std::wstring full = dir + L"\\" + ffd.cFileName;
@@ -175,6 +206,12 @@ void ScanFolder(const std::wstring& dir, const std::vector<std::wstring>& exts, 
     FindClose(h);
     std::sort(out.begin(), out.end());
     LogMsg("ScanFolder %s -> %zu files", WideToUtf8(dir).c_str(), out.size());
+}
+
+ULONGLONG GetFileBytes(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 }
 
 void ReleaseFrameTex() {
@@ -192,11 +229,7 @@ bool EnsureWIC() {
     HRESULT hr = CoCreateInstance(
         CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic)
     );
-    if (FAILED(hr) || !g_wic) {
-        LogMsg("EnsureWIC failed hr=0x%08X", static_cast<unsigned>(hr));
-        return false;
-    }
-    return true;
+    return SUCCEEDED(hr) && g_wic != nullptr;
 }
 
 bool LoadImageToTexture(
@@ -206,18 +239,11 @@ bool LoadImageToTexture(
     UINT* outW = nullptr,
     UINT* outH = nullptr
 ) {
-    if (!dev || !outTex || !EnsureWIC()) return false;
-    if (!PathFileExistsW(path.c_str())) {
-        LogMsg("Image missing: %s", WideToUtf8(path).c_str());
-        return false;
-    }
+    if (!dev || !outTex || !EnsureWIC() || !PathFileExistsW(path.c_str())) return false;
 
     IWICBitmapDecoder* decoder = nullptr;
-    HRESULT hr = g_wic->CreateDecoderFromFilename(
-        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder
-    );
-    if (FAILED(hr)) {
-        LogMsg("WIC decoder failed %s hr=0x%08X", WideToUtf8(path).c_str(), static_cast<unsigned>(hr));
+    if (FAILED(g_wic->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) {
         return false;
     }
 
@@ -225,7 +251,7 @@ bool LoadImageToTexture(
     IWICFormatConverter* converter = nullptr;
     UINT w = 0, h = 0;
 
-    hr = decoder->GetFrame(0, &frame);
+    HRESULT hr = decoder->GetFrame(0, &frame);
     if (SUCCEEDED(hr)) hr = frame->GetSize(&w, &h);
     if (SUCCEEDED(hr)) hr = g_wic->CreateFormatConverter(&converter);
     if (SUCCEEDED(hr)) {
@@ -237,7 +263,7 @@ bool LoadImageToTexture(
     IDirect3DTexture9* tex = nullptr;
     if (SUCCEEDED(hr) && w > 0 && h > 0) {
         hr = dev->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr);
-    } else if (SUCCEEDED(hr)) {
+    } else {
         hr = E_FAIL;
     }
 
@@ -267,7 +293,6 @@ bool LoadImageToTexture(
 
     if (FAILED(hr) || !tex) {
         if (tex) tex->Release();
-        LogMsg("LoadImageToTexture failed %s hr=0x%08X", WideToUtf8(path).c_str(), static_cast<unsigned>(hr));
         return false;
     }
 
@@ -275,30 +300,30 @@ bool LoadImageToTexture(
     *outTex = tex;
     if (outW) *outW = w;
     if (outH) *outH = h;
-    LogMsg("Loaded image %s (%ux%u)", WideToUtf8(path).c_str(), w, h);
+    LogMsg("Loaded photo %s (%ux%u)", WideToUtf8(path).c_str(), w, h);
     return true;
 }
 
 bool OpenVideo(IDirect3DDevice9* dev, int index) {
     CloseVideo();
-    if (!dev || g_videos.empty()) {
-        LogMsg("OpenVideo skipped (dev=%p videos=%zu)", dev, g_videos.size());
-        return false;
-    }
+    if (!dev || g_videos.empty()) return false;
 
     const int n = static_cast<int>(g_videos.size());
     index = ((index % n) + n) % n;
     g_videoIdx = index;
 
+    const std::wstring& path = g_videos[g_videoIdx];
+    const ULONGLONG bytes = GetFileBytes(path);
+    const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+
     IMFAttributes* attrs = nullptr;
     MFCreateAttributes(&attrs, 2);
     if (attrs) attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
 
-    HRESULT hr = MFCreateSourceReaderFromURL(g_videos[g_videoIdx].c_str(), attrs, &g_reader);
+    HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), attrs, &g_reader);
     if (attrs) attrs->Release();
     if (FAILED(hr) || !g_reader) {
-        LogMsg("MFCreateSourceReader failed [%d] %s hr=0x%08X",
-               g_videoIdx, WideToUtf8(g_videos[g_videoIdx]).c_str(), static_cast<unsigned>(hr));
+        LogMsg("Video open FAILED [%.2f MB] %s hr=0x%08X", mb, WideToUtf8(path).c_str(), static_cast<unsigned>(hr));
         return false;
     }
 
@@ -323,11 +348,13 @@ bool OpenVideo(IDirect3DDevice9* dev, int index) {
     }
 
     if (w == 0 || h == 0) { w = 640; h = 360; }
+    if (w > 1280 || h > 720 || mb > 150.0) {
+        LogMsg("WARN heavy video: %ux%u %.2f MB (recommend <=1280x720, <=100MB, H.264 MP4)", w, h, mb);
+    }
+
     if (g_frameW != w || g_frameH != h || !g_frameTex) {
         ReleaseFrameTex();
-        HRESULT thr = dev->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_frameTex, nullptr);
-        if (FAILED(thr)) {
-            LogMsg("CreateTexture for video failed (%ux%u) hr=0x%08X", w, h, static_cast<unsigned>(thr));
+        if (FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_frameTex, nullptr))) {
             return false;
         }
         g_frameW = w;
@@ -341,7 +368,7 @@ bool OpenVideo(IDirect3DDevice9* dev, int index) {
     QueryPerformanceCounter(&now);
     g_qpcFreq = freq.QuadPart > 0 ? static_cast<double>(freq.QuadPart) : 1.0;
     g_startQpc = now.QuadPart;
-    LogMsg("Opened video [%d/%d] %s (%ux%u)", g_videoIdx + 1, n, WideToUtf8(g_videos[g_videoIdx]).c_str(), w, h);
+    LogMsg("Opened video [%d/%d] %ux%u %.2f MB %s", g_videoIdx + 1, n, w, h, mb, WideToUtf8(path).c_str());
     return true;
 }
 
@@ -353,7 +380,7 @@ void UpdateVideoFrame() {
     const double elapsedSec = static_cast<double>(now.QuadPart - g_startQpc) / g_qpcFreq;
     const LONGLONG targetPts = static_cast<LONGLONG>(elapsedSec * 10000000.0);
 
-    for (int safety = 0; safety < 4; ++safety) {
+    for (int safety = 0; safety < 2; ++safety) { // Capped at 2 to avoid heavy lag spikes
         IMFSample* sample = nullptr;
         DWORD flags = 0;
         LONGLONG pts = 0;
@@ -402,16 +429,12 @@ void UpdateVideoFrame() {
 }
 
 void ShowPhoto(IDirect3DDevice9* dev, int index) {
-    if (!dev || g_photos.empty()) {
-        LogMsg("ShowPhoto skipped (photos=%zu)", g_photos.size());
-        return;
-    }
+    if (!dev || g_photos.empty()) return;
     CloseVideo();
     const int n = static_cast<int>(g_photos.size());
     index = ((index % n) + n) % n;
     g_photoIdx = index;
     LoadImageToTexture(dev, g_photos[g_photoIdx], &g_frameTex, &g_frameW, &g_frameH);
-    LogMsg("Photo mode [%d/%d]", g_photoIdx + 1, n);
 }
 
 void DrawQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, float x, float y, float w, float h, D3DCOLOR color = 0xFFFFFFFF) {
@@ -439,7 +462,7 @@ void DrawCornerLed(IDirect3DDevice9* dev, float x, float y, float size, D3DCOLOR
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(VertexTL));
 }
 
-void HandleHotkeys(IDirect3DDevice9* dev) {
+void HandleHotkeys(IDirect3DDevice9* dev, bool nearTv) {
     static bool prev0 = false, prev9 = false, prev8 = false, prev7 = false, prev6 = false, prev5 = false;
 
     auto edge = [](bool& prev, int vk1, int vk2 = -1) -> bool {
@@ -451,14 +474,22 @@ void HandleHotkeys(IDirect3DDevice9* dev) {
     };
 
     if (edge(prev0, '0', VK_NUMPAD0)) {
+        if (!g_overlayEnabled && !nearTv) {
+            LogMsg("KEY 0 blocked: not near CJ house TV");
+            return;
+        }
         g_overlayEnabled = !g_overlayEnabled;
         LogMsg("KEY 0 -> overlay=%d", g_overlayEnabled ? 1 : 0);
         if (g_overlayEnabled) {
             ScanFolder(g_rootDir + L"\\cjtv_media\\videos", { L".mp4", L".avi", L".wmv", L".mkv" }, g_videos);
             ScanFolder(g_rootDir + L"\\cjtv_media\\photos", { L".png", L".jpg", L".jpeg", L".bmp" }, g_photos);
             if (!g_bezelTex) LoadImageToTexture(dev, g_rootDir + L"\\tv.png", &g_bezelTex);
-            if (g_photoMode) ShowPhoto(dev, g_photoIdx);
-            else OpenVideo(dev, g_videoIdx);
+            if (g_photoMode || g_videos.empty()) {
+                g_photoMode = true;
+                ShowPhoto(dev, g_photoIdx);
+            } else {
+                OpenVideo(dev, g_videoIdx);
+            }
         } else {
             CloseVideo();
         }
@@ -468,36 +499,39 @@ void HandleHotkeys(IDirect3DDevice9* dev) {
 
     if (edge(prev9, '9', VK_NUMPAD9)) {
         g_photoMode = false;
-        LogMsg("KEY 9 -> next video");
-        OpenVideo(dev, g_videoIdx + 1);
+        if (!OpenVideo(dev, g_videoIdx + 1)) {
+            g_photoMode = true;
+            ShowPhoto(dev, g_photoIdx);
+        }
     }
 
     if (edge(prev8, '8', VK_NUMPAD8)) {
         g_photoMode = false;
-        LogMsg("KEY 8 -> prev video");
-        OpenVideo(dev, g_videoIdx - 1);
+        if (!OpenVideo(dev, g_videoIdx - 1)) {
+            g_photoMode = true;
+            ShowPhoto(dev, g_photoIdx);
+        }
     }
 
     if (edge(prev7, '7', VK_NUMPAD7)) {
         if (!g_photoMode) {
             g_photoMode = true;
-            LogMsg("KEY 7 -> photo mode");
             ShowPhoto(dev, g_photoIdx);
         } else {
-            LogMsg("KEY 7 -> next photo");
             ShowPhoto(dev, g_photoIdx + 1);
         }
     }
 
     if (edge(prev6, '6', VK_NUMPAD6)) {
         g_photoMode = false;
-        LogMsg("KEY 6 -> video mode");
-        OpenVideo(dev, g_videoIdx);
+        if (!OpenVideo(dev, g_videoIdx)) {
+            g_photoMode = true;
+            ShowPhoto(dev, g_photoIdx);
+        }
     }
 
     if (edge(prev5, '5', VK_NUMPAD5)) {
         g_muted = !g_muted;
-        LogMsg("KEY 5 -> muted=%d", g_muted ? 1 : 0);
         if (g_reader) {
             g_reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), g_muted ? FALSE : TRUE);
         }
@@ -516,21 +550,30 @@ HRESULT STDMETHODCALLTYPE Hooked_EndScene(IDirect3DDevice9* dev) {
     if (!g_loggedFirstEnd) {
         g_loggedFirstEnd = true;
         g_liveDev = dev;
-        void** liveVt = dev ? *reinterpret_cast<void***>(dev) : nullptr;
-        LogMsg("FIRST EndScene dev=%p liveVtable=%p dummyVtable=%p match=%d",
-               dev, liveVt, g_dummyVtable, (liveVt == g_dummyVtable) ? 1 : 0);
+        LogMsg("FIRST EndScene dev=%p", dev);
     }
+
+    float dist = 0.0f;
+    int area = 0;
+    bool nearTv = IsNearCJHouseTV(&dist, &area);
+    if (g_overlayEnabled && !nearTv) {
+        // Left CJ house / TV zone -> auto turn off
+        g_overlayEnabled = false;
+        CloseVideo();
+        LogMsg("Overlay auto-OFF (area=%d dist=%.1f)", area, dist);
+    }
+    g_lastNearTv = nearTv;
 
     ULONGLONG now = GetTickCount64();
     if (now - g_lastLogTick >= 5000) {
         g_lastLogTick = now;
-        LogMsg("HEARTBEAT calls=%llu overlay=%d photoMode=%d muted=%d tex=%p bezel=%p",
-               g_endSceneCalls, g_overlayEnabled ? 1 : 0, g_photoMode ? 1 : 0,
-               g_muted ? 1 : 0, g_frameTex, g_bezelTex);
+        LogMsg("HEARTBEAT calls=%llu nearTV=%d area=%d dist=%.1f overlay=%d mode=%s",
+               g_endSceneCalls, nearTv ? 1 : 0, area, dist, g_overlayEnabled ? 1 : 0,
+               g_photoMode ? "PHOTO" : "VIDEO");
     }
 
     if (dev) {
-        HandleHotkeys(dev);
+        HandleHotkeys(dev, nearTv);
 
         D3DVIEWPORT9 vp{};
         if (SUCCEEDED(dev->GetViewport(&vp))) {
@@ -552,8 +595,8 @@ HRESULT STDMETHODCALLTYPE Hooked_EndScene(IDirect3DDevice9* dev) {
             dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
 
-            // Top-right status LED: Amber = ON/hooked, Green = overlay ON
-            D3DCOLOR led = g_overlayEnabled ? 0xFF00FF66 : 0xFFFFAA00;
+            // LED: Green = overlay ON, Cyan = near CJ TV (ready), Amber = elsewhere
+            D3DCOLOR led = g_overlayEnabled ? 0xFF00FF66 : (nearTv ? 0xFF00E5FF : 0xFFFFAA00);
             DrawCornerLed(dev, sw - 22.0f, 10.0f, 12.0f, led);
 
             if (g_overlayEnabled) {
@@ -587,7 +630,6 @@ HRESULT STDMETHODCALLTYPE Hooked_EndScene(IDirect3DDevice9* dev) {
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
-    LogMsg("Device Reset");
     CloseVideo();
     ReleaseFrameTex();
     if (g_bezelTex) { g_bezelTex->Release(); g_bezelTex = nullptr; }
@@ -596,39 +638,25 @@ HRESULT STDMETHODCALLTYPE Hooked_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMET
 }
 
 bool PatchVTable(void** vtable, size_t idx, void* newFunc, void** oldFunc, const char* name) {
-    if (!vtable || IsBadReadPtr(&vtable[idx], sizeof(void*))) {
-        LogMsg("Invalid vtable for %s [%zu]", name, idx);
-        return false;
-    }
+    if (!vtable || IsBadReadPtr(&vtable[idx], sizeof(void*))) return false;
     DWORD oldProt = 0;
-    if (!VirtualProtect(&vtable[idx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-        LogMsg("VirtualProtect failed for %s (err=%lu)", name, GetLastError());
-        return false;
-    }
+    if (!VirtualProtect(&vtable[idx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) return false;
     *oldFunc = vtable[idx];
     vtable[idx] = newFunc;
     VirtualProtect(&vtable[idx], sizeof(void*), oldProt, &oldProt);
-    LogMsg("Hooked %s [%zu] orig=%p -> hook=%p", name, idx, *oldFunc, newFunc);
+    LogMsg("Hooked %s [%zu]", name, idx);
     return true;
 }
 
 bool TryHookLiveDevice() {
-    if (IsBadReadPtr(reinterpret_cast<const void*>(SA_D3D9_DEVICE_PTR), sizeof(void*))) {
-        return false;
-    }
+    if (IsBadReadPtr(reinterpret_cast<const void*>(SA_D3D9_DEVICE_PTR), sizeof(void*))) return false;
     auto* dev = *reinterpret_cast<IDirect3DDevice9**>(SA_D3D9_DEVICE_PTR);
-    if (!dev || IsBadReadPtr(dev, sizeof(void*))) {
-        return false;
-    }
+    if (!dev || IsBadReadPtr(dev, sizeof(void*))) return false;
 
     void** vt = *reinterpret_cast<void***>(dev);
-    if (!vt || IsBadReadPtr(&vt[42], sizeof(void*)) || IsBadReadPtr(&vt[16], sizeof(void*))) {
-        return false;
-    }
+    if (!vt || IsBadReadPtr(&vt[42], sizeof(void*)) || IsBadReadPtr(&vt[16], sizeof(void*))) return false;
 
-    if (g_liveHooked && g_liveVtable == vt && vt[42] == reinterpret_cast<void*>(&Hooked_EndScene)) {
-        return true;
-    }
+    if (g_liveHooked && g_liveVtable == vt && vt[42] == reinterpret_cast<void*>(&Hooked_EndScene)) return true;
 
     if (vt[42] != reinterpret_cast<void*>(&Hooked_EndScene)) {
         void* prevEnd = nullptr;
@@ -642,7 +670,6 @@ bool TryHookLiveDevice() {
         g_liveVtable = vt;
         g_liveDev = dev;
         g_liveHooked = true;
-        LogMsg("Live device hooked dev=%p vt=%p", dev, vt);
     }
     return true;
 }
@@ -662,13 +689,14 @@ DWORD WINAPI InitThread(LPVOID) {
     _wfopen_s(&fp, g_reportPath.c_str(), L"w");
     if (fp) std::fclose(fp);
 
+    g_allowAnywhere = PathFileExistsW((g_rootDir + L"\\cjtv_anywhere.flag").c_str());
     InitCornerConsole();
-    LogMsg("CJTV InitThread start root=%s", WideToUtf8(g_rootDir).c_str());
+    LogMsg("CJTV start root=%s allowAnywhere=%d", WideToUtf8(g_rootDir).c_str(), g_allowAnywhere ? 1 : 0);
 
     HRESULT chr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT mhr = MFStartup(MF_VERSION);
     g_mfReady = SUCCEEDED(mhr);
-    LogMsg("COM hr=0x%08X MFStartup hr=0x%08X", static_cast<unsigned>(chr), static_cast<unsigned>(mhr));
+    LogMsg("COM=0x%08X MF=0x%08X", static_cast<unsigned>(chr), static_cast<unsigned>(mhr));
 
     EnsureDir(g_rootDir + L"\\cjtv_media");
     EnsureDir(g_rootDir + L"\\cjtv_media\\videos");
@@ -677,43 +705,10 @@ DWORD WINAPI InitThread(LPVOID) {
     ScanFolder(g_rootDir + L"\\cjtv_media\\videos", { L".mp4", L".avi", L".wmv", L".mkv" }, g_videos);
     ScanFolder(g_rootDir + L"\\cjtv_media\\photos", { L".png", L".jpg", L".jpeg", L".bmp" }, g_photos);
 
-    // Dummy device sirf reference/log ke liye
-    IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (d3d) {
-        HWND hwnd = CreateWindowExW(
-            0, L"STATIC", L"d3d_dummy", WS_POPUP,
-            0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr
-        );
-        D3DPRESENT_PARAMETERS pp{};
-        pp.Windowed = TRUE;
-        pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-        pp.BackBufferFormat = D3DFMT_X8R8G8B8;
-
-        IDirect3DDevice9* dummyDev = nullptr;
-        HRESULT dhr = d3d->CreateDevice(
-            D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dummyDev
-        );
-        LogMsg("Dummy CreateDevice hr=0x%08X dev=%p", static_cast<unsigned>(dhr), dummyDev);
-        if (SUCCEEDED(dhr) && dummyDev) {
-            g_dummyVtable = *reinterpret_cast<void***>(dummyDev);
-            dummyDev->Release();
-        }
-        if (hwnd) DestroyWindow(hwnd);
-        d3d->Release();
-    }
-
-    // GTA SA ke live D3D9 device ka wait aur hook
     for (int i = 0; i < 600; ++i) {
-        if (TryHookLiveDevice()) {
-            break;
-        }
+        if (TryHookLiveDevice()) break;
         Sleep(100);
     }
-
-    if (!g_liveHooked) {
-        LogMsg("WARNING: Live device never hooked (0x%08X)", static_cast<unsigned>(SA_D3D9_DEVICE_PTR));
-    }
-
     return 0;
 }
 
@@ -725,25 +720,18 @@ BOOL WINAPI DllMain(HMODULE hMod, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(hMod);
         CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {
-        LogMsg("DllMain DETACH calls=%llu liveHooked=%d", g_endSceneCalls, g_liveHooked ? 1 : 0);
+        LogMsg("DETACH calls=%llu", g_endSceneCalls);
         if (g_liveHooked && g_liveVtable) {
             void* ignored = nullptr;
-            if (g_origEndScene) {
-                PatchVTable(g_liveVtable, 42, reinterpret_cast<void*>(g_origEndScene), &ignored, "Restore_EndScene");
-            }
-            if (g_origReset) {
-                PatchVTable(g_liveVtable, 16, reinterpret_cast<void*>(g_origReset), &ignored, "Restore_Reset");
-            }
+            if (g_origEndScene) PatchVTable(g_liveVtable, 42, reinterpret_cast<void*>(g_origEndScene), &ignored, "Restore_EndScene");
+            if (g_origReset)    PatchVTable(g_liveVtable, 16, reinterpret_cast<void*>(g_origReset),    &ignored, "Restore_Reset");
         }
         CloseVideo();
         ReleaseFrameTex();
         if (g_bezelTex) { g_bezelTex->Release(); g_bezelTex = nullptr; }
         if (g_wic) { g_wic->Release(); g_wic = nullptr; }
         if (g_mfReady) { MFShutdown(); g_mfReady = false; }
-        if (g_logCsReady) {
-            DeleteCriticalSection(&g_logCs);
-            g_logCsReady = false;
-        }
+        if (g_logCsReady) { DeleteCriticalSection(&g_logCs); g_logCsReady = false; }
     }
     return TRUE;
 }

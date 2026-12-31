@@ -122,7 +122,7 @@ bool LoadImageToTexture(IDirect3DDevice9* dev, const std::wstring& path, IDirect
 
     if (SUCCEEDED(hr) && tex) {
         D3DLOCKED_RECT lr{};
-        if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, D3DLOCKED_RECT_DISCARD))) {
+        if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
             std::vector<BYTE> buf(w * h * 4);
             hr = converter->CopyPixels(nullptr, w * 4, (UINT)buf.size(), buf.data());
             if (SUCCEEDED(hr)) {
@@ -243,7 +243,7 @@ void UpdateVideoFrame() {
             DWORD len = 0;
             if (SUCCEEDED(buf->Lock(&src, nullptr, &len))) {
                 D3DLOCKED_RECT lr{};
-                if (SUCCEEDED(g_frameTex->LockRect(0, &lr, nullptr, D3DLOCKED_RECT_DISCARD))) {
+                if (SUCCEEDED(g_frameTex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
                     UINT rowBytes = g_frameW * 4;
                     for (UINT y = 0; y < g_frameH; ++y) {
                         memcpy((BYTE*)lr.pBits + y * lr.Pitch, src + y * rowBytes, rowBytes);

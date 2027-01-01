@@ -14,13 +14,6 @@ constexpr DWORD ADDR_ACTIVE_INTERIOR = 0x00A4AD2C;
 constexpr DWORD ADDR_GAME_PAUSED     = 0x00BA6748;
 constexpr int   CJ_HOUSE_INTERIOR_ID = 1;
 
-// D3D9 vtable indices
-constexpr UINT VTABLE_RESET    = 16;
-constexpr UINT VTABLE_ENDSCENE = 42;
-
-typedef HRESULT(APIENTRY* Reset_t)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
-typedef HRESULT(APIENTRY* EndScene_t)(IDirect3DDevice9*);
-
 struct GalleryItem {
     std::wstring path;
     IDirect3DTexture9* tex = nullptr;
@@ -32,21 +25,9 @@ struct Vertex {
     float u, v;
 };
 
-struct TrampolineHook {
-    BYTE* target = nullptr;
-    BYTE original[5]{};
-    BYTE* gateway = nullptr;
-    bool installed = false;
-};
-
 static HMODULE g_module = nullptr;
-static TrampolineHook g_resetHook;
-static TrampolineHook g_endSceneHook;
-static Reset_t oReset = nullptr;
-static EndScene_t oEndScene = nullptr;
-
 static IDirect3DDevice9* g_boundDev = nullptr;
-static bool g_wicReady = false;
+static volatile LONG g_comInitState = 0; // 0=none, 1=ready
 
 static bool g_overlayEnabled = false;
 static bool g_showingBlackScreen = true;
@@ -60,12 +41,12 @@ static std::vector<GalleryItem> g_items;
 
 static void InitPaths() {
     wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH); // gta_sa.exe folder
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
     PathRemoveFileSpecW(exePath);
     g_exeDir = exePath;
 
     g_galleryDir = g_exeDir + L"\\CJTV_Gallery\\";
-    g_blackScreenPath = g_exeDir + L"\\black_screen.png"; // exe ke paas
+    g_blackScreenPath = g_exeDir + L"\\black_screen.png";
 }
 
 static bool SafeReadDword(DWORD addr, DWORD& out) {
@@ -110,10 +91,10 @@ static bool IsGamePaused() {
 }
 
 static void EnsureWIC() {
-    if (g_wicReady) return;
+    if (g_comInitState == 1) return;
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
-        g_wicReady = true;
+        InterlockedExchange(&g_comInitState, 1);
     }
 }
 
@@ -132,7 +113,9 @@ static void ReleaseGalleryTextures() {
 }
 
 static IDirect3DTexture9* LoadTextureFromFileWIC(IDirect3DDevice9* dev, const wchar_t* path) {
-    if (!dev || !path) return nullptr;
+    if (!dev || !path || GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        return nullptr;
+    }
     EnsureWIC();
 
     IWICImagingFactory* factory = nullptr;
@@ -201,7 +184,6 @@ static void LoadGallery(IDirect3DDevice9* dev) {
     g_currentIndex = 0;
     g_showingBlackScreen = true;
 
-    // Pehle exe ke paas black_screen.png, fallback CJTV_Gallery\black_screen.png
     g_blackTex = LoadTextureFromFileWIC(dev, g_blackScreenPath.c_str());
     if (!g_blackTex) {
         std::wstring fallback = g_galleryDir + L"black_screen.png";
@@ -290,7 +272,18 @@ static void DrawQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, float x, flo
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
 }
 
-static void RenderTVGalleryOverlay(IDirect3DDevice9* dev) {
+// Call this from your actual D3D9 device Reset hook (before oReset)
+extern "C" __declspec(dllexport) void CJTV_OnDeviceReset() {
+    g_overlayEnabled = false;
+    g_showingBlackScreen = true;
+    ReleaseGalleryTextures();
+    g_boundDev = nullptr;
+}
+
+// Call this from your actual D3D9 device EndScene hook (before oEndScene)
+extern "C" __declspec(dllexport) void CJTV_RenderTVGalleryOverlay(IDirect3DDevice9* dev) {
+    if (!dev) return;
+
     if (!IsPlayerInCJsHouse()) {
         g_overlayEnabled = false;
         g_showingBlackScreen = true;
@@ -328,7 +321,6 @@ static void RenderTVGalleryOverlay(IDirect3DDevice9* dev) {
     dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
     dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
 
-    // 1) TV Frame / Border (dark bezel)
     float tvW = vp.Width * 0.34f;
     float tvH = vp.Height * 0.34f;
     float tvX = vp.Width - tvW - 24.0f;
@@ -336,8 +328,6 @@ static void RenderTVGalleryOverlay(IDirect3DDevice9* dev) {
 
     dev->SetTexture(0, nullptr);
     DrawQuad(dev, nullptr, tvX - 6.0f, tvY - 6.0f, tvW + 12.0f, tvH + 12.0f, D3DCOLOR_ARGB(230, 15, 15, 18));
-
-    // 2) Active TV Gallery Image (black_screen.png on 0, then 9/8)
     DrawQuad(dev, activeTex, tvX, tvY, tvW, tvH, D3DCOLOR_ARGB(255, 255, 255, 255));
 
     if (stateBlock) {
@@ -346,127 +336,11 @@ static void RenderTVGalleryOverlay(IDirect3DDevice9* dev) {
     }
 }
 
-static bool InstallTrampoline(void* targetFn, void* hookFn, TrampolineHook& out) {
-    BYTE* target = (BYTE*)targetFn;
-    if (!target || out.installed) return false;
-
-    BYTE* gateway = (BYTE*)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!gateway) return false;
-
-    memcpy(gateway, target, 5);
-    gateway[5] = 0xE9;
-    *(DWORD*)(gateway + 6) = (DWORD)((target + 5) - (gateway + 10));
-
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        VirtualFree(gateway, 0, MEM_RELEASE);
-        return false;
-    }
-
-    memcpy(out.original, target, 5);
-    target[0] = 0xE9;
-    *(DWORD*)(target + 1) = (DWORD)((BYTE*)hookFn - (target + 5));
-    VirtualProtect(target, 5, oldProtect, &oldProtect);
-
-    FlushInstructionCache(GetCurrentProcess(), target, 5);
-    FlushInstructionCache(GetCurrentProcess(), gateway, 32);
-
-    out.target = target;
-    out.gateway = gateway;
-    out.installed = true;
-    return true;
-}
-
-static void RemoveTrampoline(TrampolineHook& h) {
-    if (!h.installed || !h.target) return;
-    DWORD oldProtect = 0;
-    if (VirtualProtect(h.target, 5, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        memcpy(h.target, h.original, 5);
-        VirtualProtect(h.target, 5, oldProtect, &oldProtect);
-    }
-    if (h.gateway) {
-        VirtualFree(h.gateway, 0, MEM_RELEASE);
-        h.gateway = nullptr;
-    }
-    h.installed = false;
-}
-
-static HRESULT APIENTRY HookedReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* params) {
-    g_overlayEnabled = false;
-    g_showingBlackScreen = true;
-    ReleaseGalleryTextures();
-    return oReset(dev, params);
-}
-
-static HRESULT APIENTRY HookedEndScene(IDirect3DDevice9* dev) {
-    if (dev) {
-        RenderTVGalleryOverlay(dev);
-    }
-    return oEndScene(dev);
-}
-
-static DWORD WINAPI InitThread(LPVOID) {
-    InitPaths();
-
-    IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) return 0;
-
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = DefWindowProcW;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"CJTVGalleryHookWnd";
-    RegisterClassW(&wc);
-
-    HWND hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"", WS_POPUP,
-        0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr
-    );
-    if (!hwnd) {
-        d3d->Release();
-        return 0;
-    }
-
-    D3DPRESENT_PARAMETERS pp{};
-    pp.Windowed = TRUE;
-    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.hDeviceWindow = hwnd;
-
-    IDirect3DDevice9* dummyDev = nullptr;
-    if (SUCCEEDED(d3d->CreateDevice(
-        D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dummyDev
-    ))) {
-        void** vtable = *(void***)dummyDev;
-
-        if (InstallTrampoline(vtable[VTABLE_RESET], (void*)HookedReset, g_resetHook)) {
-            oReset = (Reset_t)g_resetHook.gateway;
-        }
-        if (InstallTrampoline(vtable[VTABLE_ENDSCENE], (void*)HookedEndScene, g_endSceneHook)) {
-            oEndScene = (EndScene_t)g_endSceneHook.gateway;
-        }
-        dummyDev->Release();
-    }
-
-    DestroyWindow(hwnd);
-    UnregisterClassW(wc.lpszClassName, wc.hInstance);
-    d3d->Release();
-    return 0;
-}
-
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = hModule;
         DisableThreadLibraryCalls(hModule);
-        HANDLE hThread = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
-        if (hThread) CloseHandle(hThread);
-    } else if (reason == DLL_PROCESS_DETACH) {
-        RemoveTrampoline(g_endSceneHook);
-        RemoveTrampoline(g_resetHook);
-        ReleaseGalleryTextures();
-        if (g_wicReady) {
-            CoUninitialize();
-            g_wicReady = false;
-        }
+        InitPaths();
     }
     return TRUE;
 }

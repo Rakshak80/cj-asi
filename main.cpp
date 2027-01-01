@@ -14,6 +14,11 @@ constexpr DWORD ADDR_ACTIVE_INTERIOR = 0x00A4AD2C;
 constexpr DWORD ADDR_GAME_PAUSED     = 0x00BA6748;
 constexpr int   CJ_HOUSE_INTERIOR_ID = 1;
 
+// Set to 1 only to test 0/9/8 outside CJ's house
+#ifndef CJTV_TEST_BYPASS_INTERIOR
+#define CJTV_TEST_BYPASS_INTERIOR 0
+#endif
+
 struct GalleryItem {
     std::wstring path;
     IDirect3DTexture9* tex = nullptr;
@@ -27,7 +32,7 @@ struct Vertex {
 
 static HMODULE g_module = nullptr;
 static IDirect3DDevice9* g_boundDev = nullptr;
-static volatile LONG g_comInitState = 0; // 0=none, 1=ready
+static volatile LONG g_comInitState = 0;
 
 static bool g_overlayEnabled = false;
 static bool g_showingBlackScreen = true;
@@ -77,17 +82,29 @@ static bool SafeReadByte(DWORD addr, BYTE& out) {
 }
 
 static bool IsPlayerInCJsHouse() {
+#if CJTV_TEST_BYPASS_INTERIOR
+    return true;
+#else
     DWORD ped = 0;
     int interior = -1;
     if (!SafeReadDword(ADDR_PLAYER_PED, ped) || ped == 0) return false;
     if (!SafeReadInt(ADDR_ACTIVE_INTERIOR, interior)) return false;
     return interior == CJ_HOUSE_INTERIOR_ID;
+#endif
 }
 
 static bool IsGamePaused() {
     BYTE paused = 0;
     if (!SafeReadByte(ADDR_GAME_PAUSED, paused)) return false;
     return paused != 0;
+}
+
+static bool IsGameForeground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
 }
 
 static void EnsureWIC() {
@@ -216,14 +233,21 @@ static void LoadGallery(IDirect3DDevice9* dev) {
     });
 }
 
+static bool IsKeyDownAny(int vkMain, int vkNum) {
+    return ((GetAsyncKeyState(vkMain) & 0x8000) != 0) ||
+           ((GetAsyncKeyState(vkNum) & 0x8000) != 0);
+}
+
 static void HandleHotkeys(IDirect3DDevice9* dev) {
+    if (!IsGameForeground()) return;
+
     static bool prev0 = false, prev9 = false, prev8 = false;
     static DWORD lastTick = 0;
     DWORD now = GetTickCount();
 
-    bool cur0 = (GetAsyncKeyState('0') & 0x8000) != 0;
-    bool cur9 = (GetAsyncKeyState('9') & 0x8000) != 0;
-    bool cur8 = (GetAsyncKeyState('8') & 0x8000) != 0;
+    bool cur0 = IsKeyDownAny('0', VK_NUMPAD0);
+    bool cur9 = IsKeyDownAny('9', VK_NUMPAD9);
+    bool cur8 = IsKeyDownAny('8', VK_NUMPAD8);
 
     if (now - lastTick > 180) {
         if (cur0 && !prev0) {
@@ -272,7 +296,6 @@ static void DrawQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, float x, flo
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
 }
 
-// Call this from your actual D3D9 device Reset hook (before oReset)
 extern "C" __declspec(dllexport) void CJTV_OnDeviceReset() {
     g_overlayEnabled = false;
     g_showingBlackScreen = true;
@@ -280,7 +303,6 @@ extern "C" __declspec(dllexport) void CJTV_OnDeviceReset() {
     g_boundDev = nullptr;
 }
 
-// Call this from your actual D3D9 device EndScene hook (before oEndScene)
 extern "C" __declspec(dllexport) void CJTV_RenderTVGalleryOverlay(IDirect3DDevice9* dev) {
     if (!dev) return;
 

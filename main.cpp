@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <cstring>
 
-// GTA SA (1.0 US conventions) memory addresses
+// GTA SA (1.0 US) addresses
 constexpr DWORD ADDR_PLAYER_PED      = 0x00B6F5F0;
 constexpr DWORD ADDR_ACTIVE_INTERIOR = 0x00A4AD2C;
 constexpr DWORD ADDR_GAME_PAUSED     = 0x00BA6748;
@@ -28,49 +28,92 @@ struct GalleryItem {
 
 struct Vertex {
     float x, y, z, rhw;
+    D3DCOLOR color;
     float u, v;
 };
 
+struct TrampolineHook {
+    BYTE* target = nullptr;
+    BYTE original[5]{};
+    BYTE* gateway = nullptr;
+    bool installed = false;
+};
+
 static HMODULE g_module = nullptr;
+static TrampolineHook g_resetHook;
+static TrampolineHook g_endSceneHook;
 static Reset_t oReset = nullptr;
 static EndScene_t oEndScene = nullptr;
-static void** g_vtable = nullptr;
+
+static IDirect3DDevice9* g_boundDev = nullptr;
+static bool g_wicReady = false;
 
 static bool g_overlayEnabled = false;
 static bool g_showingBlackScreen = true;
 static int g_currentIndex = 0;
-static bool g_comInitialized = false;
 
+static std::wstring g_exeDir;
 static std::wstring g_galleryDir;
 static std::wstring g_blackScreenPath;
 static IDirect3DTexture9* g_blackTex = nullptr;
 static std::vector<GalleryItem> g_items;
 
 static void InitPaths() {
-    wchar_t modPath[MAX_PATH]{};
-    GetModuleFileNameW(g_module, modPath, MAX_PATH);
-    PathRemoveFileSpecW(modPath);
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH); // gta_sa.exe folder
+    PathRemoveFileSpecW(exePath);
+    g_exeDir = exePath;
 
-    g_galleryDir = std::wstring(modPath) + L"\\CJTV_Gallery\\";
-    g_blackScreenPath = g_galleryDir + L"black_screen.png";
+    g_galleryDir = g_exeDir + L"\\CJTV_Gallery\\";
+    g_blackScreenPath = g_exeDir + L"\\black_screen.png"; // exe ke paas
 }
 
-static bool IsPlayerInCJsHouse() {
+static bool SafeReadDword(DWORD addr, DWORD& out) {
     __try {
-        DWORD ped = *(DWORD*)ADDR_PLAYER_PED;
-        if (!ped) return false;
-        int interior = *(int*)ADDR_ACTIVE_INTERIOR;
-        return (interior == CJ_HOUSE_INTERIOR_ID);
+        out = *(volatile DWORD*)addr;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 
-static bool IsGamePaused() {
+static bool SafeReadInt(DWORD addr, int& out) {
     __try {
-        return (*(BYTE*)ADDR_GAME_PAUSED) != 0;
+        out = *(volatile int*)addr;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+static bool SafeReadByte(DWORD addr, BYTE& out) {
+    __try {
+        out = *(volatile BYTE*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool IsPlayerInCJsHouse() {
+    DWORD ped = 0;
+    int interior = -1;
+    if (!SafeReadDword(ADDR_PLAYER_PED, ped) || ped == 0) return false;
+    if (!SafeReadInt(ADDR_ACTIVE_INTERIOR, interior)) return false;
+    return interior == CJ_HOUSE_INTERIOR_ID;
+}
+
+static bool IsGamePaused() {
+    BYTE paused = 0;
+    if (!SafeReadByte(ADDR_GAME_PAUSED, paused)) return false;
+    return paused != 0;
+}
+
+static void EnsureWIC() {
+    if (g_wicReady) return;
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+        g_wicReady = true;
     }
 }
 
@@ -85,10 +128,12 @@ static void ReleaseGalleryTextures() {
             item.tex = nullptr;
         }
     }
+    g_items.clear();
 }
 
 static IDirect3DTexture9* LoadTextureFromFileWIC(IDirect3DDevice9* dev, const wchar_t* path) {
     if (!dev || !path) return nullptr;
+    EnsureWIC();
 
     IWICImagingFactory* factory = nullptr;
     HRESULT hr = CoCreateInstance(
@@ -134,7 +179,6 @@ static IDirect3DTexture9* LoadTextureFromFileWIC(IDirect3DDevice9* dev, const wc
     if (SUCCEEDED(hr) && tex) {
         D3DLOCKED_RECT lr{};
         if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
-
             BYTE* dst = (BYTE*)lr.pBits;
             const BYTE* src = pixels.data();
             UINT rowBytes = width * 4;
@@ -154,11 +198,15 @@ static IDirect3DTexture9* LoadTextureFromFileWIC(IDirect3DDevice9* dev, const wc
 
 static void LoadGallery(IDirect3DDevice9* dev) {
     ReleaseGalleryTextures();
-    g_items.clear();
     g_currentIndex = 0;
     g_showingBlackScreen = true;
 
+    // Pehle exe ke paas black_screen.png, fallback CJTV_Gallery\black_screen.png
     g_blackTex = LoadTextureFromFileWIC(dev, g_blackScreenPath.c_str());
+    if (!g_blackTex) {
+        std::wstring fallback = g_galleryDir + L"black_screen.png";
+        g_blackTex = LoadTextureFromFileWIC(dev, fallback.c_str());
+    }
 
     const wchar_t* patterns[] = { L"*.png", L"*.jpg", L"*.jpeg" };
     for (const wchar_t* pat : patterns) {
@@ -200,7 +248,9 @@ static void HandleHotkeys(IDirect3DDevice9* dev) {
             lastTick = now;
             g_overlayEnabled = !g_overlayEnabled;
             if (g_overlayEnabled) {
-                if (!g_blackTex && g_items.empty()) LoadGallery(dev);
+                if (!g_blackTex && g_items.empty()) {
+                    LoadGallery(dev);
+                }
                 g_showingBlackScreen = true;
                 g_currentIndex = 0;
             }
@@ -227,7 +277,20 @@ static void HandleHotkeys(IDirect3DDevice9* dev) {
     prev8 = cur8;
 }
 
-static void RenderOverlay(IDirect3DDevice9* dev) {
+static void DrawQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, float x, float y, float w, float h, D3DCOLOR tint) {
+    Vertex quad[4] = {
+        { x,     y,     0.0f, 1.0f, tint, 0.0f, 0.0f },
+        { x + w, y,     0.0f, 1.0f, tint, 1.0f, 0.0f },
+        { x,     y + h, 0.0f, 1.0f, tint, 0.0f, 1.0f },
+        { x + w, y + h, 0.0f, 1.0f, tint, 1.0f, 1.0f },
+    };
+
+    dev->SetTexture(0, tex);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+}
+
+static void RenderTVGalleryOverlay(IDirect3DDevice9* dev) {
     if (!IsPlayerInCJsHouse()) {
         g_overlayEnabled = false;
         g_showingBlackScreen = true;
@@ -236,41 +299,96 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
 
     if (IsGamePaused()) return;
 
+    if (g_boundDev != dev) {
+        ReleaseGalleryTextures();
+        g_boundDev = dev;
+    }
+
     HandleHotkeys(dev);
     if (!g_overlayEnabled) return;
 
-    IDirect3DTexture9* tex = g_showingBlackScreen || g_items.empty()
+    IDirect3DTexture9* activeTex = g_showingBlackScreen || g_items.empty()
         ? g_blackTex
         : g_items[g_currentIndex].tex;
-    if (!tex) return;
+    if (!activeTex) return;
 
     D3DVIEWPORT9 vp{};
-    dev->GetViewport(&vp);
+    if (FAILED(dev->GetViewport(&vp))) return;
 
-    float w = vp.Width * 0.28f;
-    float h = vp.Height * 0.28f;
-    float x = vp.Width - w - 24.0f;
-    float y = 24.0f;
+    IDirect3DStateBlock9* stateBlock = nullptr;
+    dev->CreateStateBlock(D3DSBT_ALL, &stateBlock);
 
-    Vertex quad[4] = {
-        { x,     y,     0.0f, 1.0f, 0.0f, 0.0f },
-        { x + w, y,     0.0f, 1.0f, 1.0f, 0.0f },
-        { x,     y + h, 0.0f, 1.0f, 0.0f, 1.0f },
-        { x + w, y + h, 0.0f, 1.0f, 1.0f, 1.0f },
-    };
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
 
-    IDirect3DBaseTexture9* prevTex = nullptr;
-    DWORD prevFVF = 0;
-    dev->GetTexture(0, &prevTex);
-    dev->GetFVF(&prevFVF);
+    // 1) TV Frame / Border (dark bezel)
+    float tvW = vp.Width * 0.34f;
+    float tvH = vp.Height * 0.34f;
+    float tvX = vp.Width - tvW - 24.0f;
+    float tvY = 24.0f;
 
-    dev->SetTexture(0, tex);
-    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+    dev->SetTexture(0, nullptr);
+    DrawQuad(dev, nullptr, tvX - 6.0f, tvY - 6.0f, tvW + 12.0f, tvH + 12.0f, D3DCOLOR_ARGB(230, 15, 15, 18));
 
-    dev->SetTexture(0, prevTex);
-    if (prevTex) prevTex->Release();
-    dev->SetFVF(prevFVF);
+    // 2) Active TV Gallery Image (black_screen.png on 0, then 9/8)
+    DrawQuad(dev, activeTex, tvX, tvY, tvW, tvH, D3DCOLOR_ARGB(255, 255, 255, 255));
+
+    if (stateBlock) {
+        stateBlock->Apply();
+        stateBlock->Release();
+    }
+}
+
+static bool InstallTrampoline(void* targetFn, void* hookFn, TrampolineHook& out) {
+    BYTE* target = (BYTE*)targetFn;
+    if (!target || out.installed) return false;
+
+    BYTE* gateway = (BYTE*)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!gateway) return false;
+
+    memcpy(gateway, target, 5);
+    gateway[5] = 0xE9;
+    *(DWORD*)(gateway + 6) = (DWORD)((target + 5) - (gateway + 10));
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        VirtualFree(gateway, 0, MEM_RELEASE);
+        return false;
+    }
+
+    memcpy(out.original, target, 5);
+    target[0] = 0xE9;
+    *(DWORD*)(target + 1) = (DWORD)((BYTE*)hookFn - (target + 5));
+    VirtualProtect(target, 5, oldProtect, &oldProtect);
+
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    FlushInstructionCache(GetCurrentProcess(), gateway, 32);
+
+    out.target = target;
+    out.gateway = gateway;
+    out.installed = true;
+    return true;
+}
+
+static void RemoveTrampoline(TrampolineHook& h) {
+    if (!h.installed || !h.target) return;
+    DWORD oldProtect = 0;
+    if (VirtualProtect(h.target, 5, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        memcpy(h.target, h.original, 5);
+        VirtualProtect(h.target, 5, oldProtect, &oldProtect);
+    }
+    if (h.gateway) {
+        VirtualFree(h.gateway, 0, MEM_RELEASE);
+        h.gateway = nullptr;
+    }
+    h.installed = false;
 }
 
 static HRESULT APIENTRY HookedReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* params) {
@@ -282,27 +400,13 @@ static HRESULT APIENTRY HookedReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS
 
 static HRESULT APIENTRY HookedEndScene(IDirect3DDevice9* dev) {
     if (dev) {
-        RenderOverlay(dev);
+        RenderTVGalleryOverlay(dev);
     }
     return oEndScene(dev);
 }
 
-static bool PatchVtableEntry(void** vtable, UINT index, void* newFunc, void** oldFunc) {
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(&vtable[index], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        return false;
-    }
-    *oldFunc = vtable[index];
-    vtable[index] = newFunc;
-    VirtualProtect(&vtable[index], sizeof(void*), oldProtect, &oldProtect);
-    return true;
-}
-
-static DWORD WINAPI HookThread(LPVOID) {
+static DWORD WINAPI InitThread(LPVOID) {
     InitPaths();
-
-    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    g_comInitialized = SUCCEEDED(hrCo);
 
     IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
     if (!d3d) return 0;
@@ -310,7 +414,7 @@ static DWORD WINAPI HookThread(LPVOID) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"CJTVGalleryDummyWnd";
+    wc.lpszClassName = L"CJTVGalleryHookWnd";
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(
@@ -332,9 +436,14 @@ static DWORD WINAPI HookThread(LPVOID) {
         D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
         D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dummyDev
     ))) {
-        g_vtable = *(void***)dummyDev;
-        PatchVtableEntry(g_vtable, VTABLE_RESET, (void*)HookedReset, (void**)&oReset);
-        PatchVtableEntry(g_vtable, VTABLE_ENDSCENE, (void*)HookedEndScene, (void**)&oEndScene);
+        void** vtable = *(void***)dummyDev;
+
+        if (InstallTrampoline(vtable[VTABLE_RESET], (void*)HookedReset, g_resetHook)) {
+            oReset = (Reset_t)g_resetHook.gateway;
+        }
+        if (InstallTrampoline(vtable[VTABLE_ENDSCENE], (void*)HookedEndScene, g_endSceneHook)) {
+            oEndScene = (EndScene_t)g_endSceneHook.gateway;
+        }
         dummyDev->Release();
     }
 
@@ -348,17 +457,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = hModule;
         DisableThreadLibraryCalls(hModule);
-        HANDLE hThread = CreateThread(nullptr, 0, HookThread, nullptr, 0, nullptr);
+        HANDLE hThread = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
         if (hThread) CloseHandle(hThread);
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (g_vtable && oReset && oEndScene) {
-            PatchVtableEntry(g_vtable, VTABLE_RESET, (void*)oReset, (void**)&oReset);
-            PatchVtableEntry(g_vtable, VTABLE_ENDSCENE, (void*)oEndScene, (void**)&oEndScene);
-        }
+        RemoveTrampoline(g_endSceneHook);
+        RemoveTrampoline(g_resetHook);
         ReleaseGalleryTextures();
-        if (g_comInitialized) {
+        if (g_wicReady) {
             CoUninitialize();
-            g_comInitialized = false;
+            g_wicReady = false;
         }
     }
     return TRUE;

@@ -3,14 +3,12 @@
 #include <windows.h>
 #include <vfw.h>
 #include <d3d9.h>
-#include <d3dx9.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #pragma comment(lib, "d3d9.lib")
-#pragma comment(lib, "d3dx9.lib")
 #pragma comment(lib, "vfw32.lib")
 
 namespace {

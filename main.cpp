@@ -133,7 +133,8 @@ static IDirect3DTexture9* LoadTextureFromFileWIC(IDirect3DDevice9* dev, const wc
 
     if (SUCCEEDED(hr) && tex) {
         D3DLOCKED_RECT lr{};
-        if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, D3DLOCKED_DISCARD))) {
+        if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
+
             BYTE* dst = (BYTE*)lr.pBits;
             const BYTE* src = pixels.data();
             UINT rowBytes = width * 4;
